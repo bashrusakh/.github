@@ -35,11 +35,13 @@ jobs:
       (github.event_name != 'pull_request_review' ||
        (github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.user.login != 'dependabot[bot]'))
-    # Only eligible jobs join the group; skipped events cannot evict useful work.
-    # Each run reconciles the complete state, so superseding pending jobs is safe.
+    # Serialize both targeted and full reconciliation in the same group.
+    # Do not coalesce different PR events; the scheduled full sweep repairs
+    # missed events (including queue overflow). No separate runner per PR.
     concurrency:
       group: merge-readiness-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -143,13 +145,33 @@ jobs:
           }
           """
 
+          single_query = """
+          query($owner: String!, $name: String!, $number: Int!) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $number) {
+                number state isDraft mergeable mergeStateStatus
+                labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+              }
+            }
+          }
+          """
+
+          def graphql(document, **variables):
+              result = api("/graphql", "POST", dict(query=document, variables=dict(owner=owner, name=name, **variables)))
+              if result.get("errors"):
+                  raise RuntimeError("GraphQL: " + json.dumps(result["errors"]))
+              return result["data"]["repository"]
+
+          def one_pr(number):
+              pr = graphql(single_query, number=number)["pullRequest"]
+              if pr is None:
+                  raise RuntimeError(f"PR #{number} not found")
+              return pr
+
           def open_prs():
               cursor = None
               while True:
-                  result = api("/graphql", "POST", dict(query=query, variables=dict(owner=owner, name=name, cursor=cursor)))
-                  if result.get("errors"):
-                      raise RuntimeError("GraphQL: " + json.dumps(result["errors"]))
-                  connection = result["data"]["repository"]["pullRequests"]
+                  connection = graphql(query, cursor=cursor)["pullRequests"]
                   yield from connection["nodes"]
                   if not connection["pageInfo"]["hasNextPage"]:
                       break
@@ -207,24 +229,84 @@ jobs:
           reconcile_closed(2, lambda path: {"state": "closed", "labels": []}, record)
           assert changes == [(1, ["merge-ready", "bug"], None)]
 
-          ensure_labels()
-          closed = closed_pr_numbers()
-          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
-              event = json.load(file)
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request_target" and event.get("action") == "closed":
-              closed.add(event["number"])
-          for number in sorted(closed):
-              reconcile_closed(number)
-          print(f"Checked {len(closed)} closed pull request(s) for stale managed labels.")
+          def event_targets(event_name, event):
+              # None means full sweep. Only use explicit, unambiguous PR numbers.
+              # CI events can omit PRs (e.g. forks); fall back to the full sweep.
+              def valid_number(number):
+                  return type(number) is int and number > 0
 
-          count = 0
-          for pr in open_prs():
+              if event_name in ("pull_request_target", "pull_request_review"):
+                  number = (event.get("pull_request") or {}).get("number")
+                  return [number] if valid_number(number) else None
+
+              if event_name in ("workflow_run", "check_suite"):
+                  source = event.get(event_name) or {}
+                  # A base-branch push or other repository-wide workflow can
+                  # affect PRs beyond any associated PRs in its payload.
+                  if event_name == "workflow_run" and source.get("event") != "pull_request":
+                      return None
+                  repo_id = (event.get("repository") or {}).get("id")
+                  prs = source.get("pull_requests") or []
+                  if repo_id is None or not prs:
+                      return None
+                  if not all(valid_number(pr.get("number")) and
+                             ((pr.get("base") or {}).get("repo") or {}).get("id") == repo_id
+                             for pr in prs):
+                      return None
+                  return sorted({pr["number"] for pr in prs})
+
+              # status payloads have no reliable PR list. Base pushes, cron,
+              # manual runs and unknown events all need repository-wide state.
+              return None
+
+          def reconcile_pr(pr):
               number = pr["number"]
               labels = pr["labels"]
               current = [label["name"] for label in labels["nodes"]]
               if labels["pageInfo"]["hasNextPage"]:
                   current = [label["name"] for label in paginate(f"{root}/issues/{number}/labels")]
               reconcile(number, current, desired(pr))
-              count += 1
-          print(f"Reconciled {count} open pull request(s).")
+
+          def run(event_name, event):
+              ensure_labels()
+              targets = event_targets(event_name, event)
+              if targets is not None:
+                  # Read current state, not the event snapshot, even for close.
+                  for number in targets:
+                      reconcile_pr(one_pr(number))
+                  print(f"Reconciled targeted pull request(s): {targets}")
+                  return
+
+              closed = closed_pr_numbers()
+              for number in sorted(closed):
+                  reconcile_closed(number)
+              print(f"Checked {len(closed)} closed pull request(s) for stale managed labels.")
+              count = 0
+              for pr in open_prs():
+                  reconcile_pr(pr)
+                  count += 1
+              print(f"Reconciled {count} open pull request(s).")
+
+          # Routing regression checks. CI payloads with incomplete or foreign
+          # association data must not narrow the sweep.
+          sample_pr = {"number": 7, "base": {"repo": {"id": 42}}}
+          sample_event = {"repository": {"id": 42}, "pull_request": sample_pr}
+          for kind in ("pull_request_target", "pull_request_review"):
+              assert event_targets(kind, sample_event) == [7]
+              assert event_targets(kind, {}) is None
+          for kind in ("workflow_run", "check_suite"):
+              payload = dict(sample_event, **{kind: {"event": "pull_request", "pull_requests": [sample_pr, sample_pr]}})
+              assert event_targets(kind, payload) == [7]
+              payload[kind]["pull_requests"].append({"number": 8})
+              assert event_targets(kind, payload) is None
+              payload[kind]["pull_requests"] = []
+              assert event_targets(kind, payload) is None
+          assert event_targets("workflow_run", dict(sample_event, workflow_run={"event": "push", "pull_requests": [sample_pr]})) is None
+          for kind in ("push", "schedule", "workflow_dispatch", "status"):
+              assert event_targets(kind, sample_event) is None
+
+          if __name__ == "__main__":
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+                  event = json.load(file)
+              run(os.environ["GITHUB_EVENT_NAME"], event)
           PY
