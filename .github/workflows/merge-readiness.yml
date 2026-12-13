@@ -120,7 +120,7 @@ jobs:
                   raise ValueError(f"Unexpected discovery event: {kind}")
           
               repo_id = (event.get("repository") or {}).get("id")
-              numbers = {pr["number"] for pr in source.get("pull_requests", [])
+              numbers = {pr["number"] for pr in (source.get("pull_requests") or [])
                          if repo_id is not None and valid_number(pr.get("number"))
                          and ((pr.get("base") or {}).get("repo") or {}).get("id") == repo_id}
               sha = source.get("head_sha")
