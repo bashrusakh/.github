@@ -47,3 +47,33 @@ metadata-only tool and label restrictions and trusted caller-policy resolution
 are unchanged. The compliance master is comment-only: it reports through a
 single managed comment (plus `hide_comment` for the resolved state) and never
 labels, assigns, closes, or renames items.
+
+## Merge readiness
+
+Callers use `bashrusakh/.github/.github/workflows/merge-readiness.yml@main`.
+The workflow owns only `merge-ready`, `merge-conflict`, and `needs-update`.
+It reads GitHub's current merge state, never merges or updates a branch,
+and does not execute PR code or use an LLM.
+
+Every eligible event requests a repository-wide reconciliation: discover and
+clean stale managed labels on closed PRs (rechecking their current state),
+then reconcile all open PRs, including drafts. Pending events are interchangeable
+because no event-specific PR list is used.
+
+The native repository-scoped concurrency group uses `queue: single` and
+`cancel-in-progress: false`: one active writer, at most one pending sweep.
+A new event replaces the pending sweep, not the active writer. Superseded
+pending runs can appear as cancelled in Actions; this is intentional.
+The next sweep reads current state and covers events for different PRs.
+No per-PR runners, external queue, lock or credentials are required.
+
+Keep caller lifecycle, review, CI start/completion, external check/status,
+base-push, manual and 15-minute scheduled triggers. CI start can invalidate a
+previous ready state; completion can restore it. The scheduled full sweep also
+repairs missed events or failed runs. Fork/Dependabot review events with
+potentially read-only tokens and self-originating workflow runs remain
+excluded by the central job guard.
+
+This is eventual reconciliation, not a merge gate. Runner availability,
+GitHub merge-state calculation and API failures can delay label updates.
+Do not configure the metadata workflow as a required status check.
