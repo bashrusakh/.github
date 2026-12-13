@@ -35,73 +35,93 @@ jobs:
 
           path = Path(".github/workflows/merge-readiness.yml")
           workflow = path.read_text()
-          # The full sweep and single-slot queue are a joint invariant.
-          assert "queue: single" in workflow
-          assert "queue: max" not in workflow
+          assert "queue: max" in workflow and "queue: single" not in workflow
           assert "cancel-in-progress: false" in workflow
-          assert "group: merge-readiness-" + "$" + "{{ github.repository }}" in workflow
-          source = workflow.split("python3 - <<'PY'\n", 1)[1]
-          source = dedent(source.rsplit("\n          PY", 1)[0])
-          scope = {"__name__": "merge_readiness_test"}
-          # The production code must not make any network request at import time.
-          with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")):
-              exec(compile(source, str(path), "exec"), scope)
-              def pr(number, state="OPEN", status="CLEAN", labels=()):
-                  return dict(number=number, state=state, isDraft=False, mergeable="MERGEABLE",
-                              mergeStateStatus=status, labels={"nodes": [{"name": l} for l in labels],
-                              "pageInfo": {"hasNextPage": False}})
+          assert "group: merge-readiness-" + "$" + "{{ github.repository }}-pr-" + "$" + "{{ matrix.pr }}" in workflow
+          assert "fail-fast: false" in workflow
+          assert 'workflows: ["*"' not in workflow
+          assert "  schedule:" not in workflow and "  workflow_dispatch:" not in workflow
 
-              # Model a burst: close, draft, conflict and review events for
-              # different PRs are replaced by one pending wake-up. Its sweep
-              # must repair every PR, regardless of which event survived.
-              scope.update(ensure_labels=Mock(),
-                           closed_pr_numbers=Mock(return_value={9, 10}),
-                           reconcile_closed=Mock(),
-                           open_prs=Mock(return_value=[
-                               pr(2, labels=["merge-conflict", "bug"]),
-                               pr(3, status="BEHIND"),
-                               pr(4, status="DIRTY", labels=["merge-ready"]),
-                               dict(pr(5, labels=["merge-ready"]), isDraft=True),
-                           ]),
-                           reconcile=Mock())
-              scope["run"]()
-              scope["ensure_labels"].assert_called_once()
-              scope["closed_pr_numbers"].assert_called_once()
-              assert [call.args for call in scope["reconcile_closed"].call_args_list] == [(9,), (10,)]
-              assert [call.args for call in scope["reconcile"].call_args_list] == [
-                  (2, ["merge-conflict", "bug"], "merge-ready"),
-                  (3, [], "needs-update"),
-                  (4, ["merge-ready"], "merge-conflict"),
-                  (5, ["merge-ready"], None),
-              ]
+          def load(delimiter):
+              source = workflow.split("python3 - <<'" + delimiter + "'\n", 1)[1]
+              source = dedent(source.split("\n          " + delimiter, 1)[0])
+              scope = {"__name__": "offline_test"}
+              with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")):
+                  exec(compile(source, str(path), "exec"), scope)
+              return scope
 
-              # The next sweep observes new state, not an earlier event payload.
-              scope["reconcile"].reset_mock()
-              scope["reconcile_closed"].reset_mock()
-              scope["closed_pr_numbers"].return_value = {2}
-              scope["open_prs"].return_value = [pr(3), pr(9, labels=["needs-update"])]
-              scope["run"]()
-              scope["reconcile_closed"].assert_called_once_with(2)
-              assert [call.args for call in scope["reconcile"].call_args_list] == [
-                  (3, [], "merge-ready"), (9, ["needs-update"], "merge-ready"),
-              ]
+          route = load("ROUTE")
+          writer = load("WRITE")
+          root = route["root"]
+          event = {"repository": {"id": 42}}
+          association = {"number": 7, "base": {"repo": {"id": 42}}}
+          foreign = {"number": 8, "base": {"repo": {"id": 99}}}
+          def pages(path, params):
+              if path == root + "/pulls":
+                  if params.get("base"):
+                      assert params["base"] == "main"
+                  return [{"number": 7, "head": {"sha": "head7"}, "merge_commit_sha": "merge7"},
+                          {"number": 9, "head": {"sha": "head9"}, "merge_commit_sha": "merge9"}]
+              assert path == root + "/issues"
+              return [{"number": 10, "pull_request": {}}, {"number": 11}]
+          targets = route["targets"]
+          assert targets("push", dict(event, ref="refs/heads/main"), pages) == [7, 9, 10]
+          assert targets("workflow_run", dict(event, workflow_run={"head_sha": "head9", "pull_requests": [association, association, foreign]}), pages) == [7, 9]
+          assert targets("check_suite", dict(event, check_suite={"head_sha": "merge7", "pull_requests": []}), pages) == [7]
+          assert targets("status", dict(event, sha="unrelated"), pages) == []
+          assert targets("status", dict(event, sha="head9"), pages) == [9]
+          assert targets("check_suite", dict(event, check_suite={"pull_requests": [foreign]}), pages) == []
+          assert targets("push", dict(event, ref="refs/tags/v1"), pages) == []
+          assert targets("workflow_run", dict(event, workflow_run={"head_sha": "head7", "pull_requests": None}), pages) == [7]
+          # Both API paths must continue past the first page.
+          requested = []
+          def page_get(path):
+              import urllib.parse
+              page = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["page"]
+              requested.append(page)
+              return list(range(100)) if page == ["1"] else [100]
+          for scope in (route, writer):
+              assert list(scope["paginate"]("/test", {"state": "open"}, page_get)) == list(range(101))
+          assert requested == [["1"], ["2"], ["1"], ["2"]]
 
-              # Exercise the actual label writer: preserve unrelated labels,
-              # remove obsolete managed labels, and make unchanged state a no-op.
-              # Load the real function in an isolated scope.
-              actual = {"__name__": "merge_readiness_writer_test"}
-              exec(compile(source, str(path), "exec"), actual)
-              actual["api"] = Mock()
-              actual["reconcile"](7, ["merge-conflict", "bug"], "merge-ready")
-              calls = actual["api"].call_args_list
-              assert len(calls) == 2
-              assert calls[0].args[0].endswith("/issues/7/labels/merge-conflict")
-              assert calls[0].args[1] == "DELETE"
-              assert calls[1].args[0].endswith("/issues/7/labels")
-              assert calls[1].args[1:] == ("POST", {"labels": ["merge-ready"]})
-              actual["api"].reset_mock()
-              actual["reconcile"](7, ["merge-ready", "bug"], "merge-ready")
-              actual["api"].assert_not_called()
+          def pr(n, state="OPEN", status="CLEAN", labels=(), draft=False):
+              return dict(number=n, state=state, isDraft=draft, mergeable="MERGEABLE",
+                          mergeStateStatus=status, labels={"nodes": [{"name": l} for l in labels],
+                          "pageInfo": {"hasNextPage": False}})
+          writer.update(ensure_label=Mock(), reconcile=Mock())
+          for snapshot, expected in [(pr(7), "merge-ready"), (pr(7, status="BEHIND"), "needs-update"),
+                                     (pr(7, status="DIRTY"), "merge-conflict"),
+                                     (pr(7, state="MERGED", labels=["merge-ready"]), None),
+                                     (pr(7, draft=True), None)]:
+              writer["reconcile"].reset_mock()
+              writer["ensure_label"].reset_mock()
+              writer["run"](7, lambda n: snapshot, Mock())
+              writer["reconcile"].assert_called_once_with(7, [l["name"] for l in snapshot["labels"]["nodes"]], expected)
+              if expected:
+                  writer["ensure_label"].assert_called_once_with(expected)
+              else:
+                  writer["ensure_label"].assert_not_called()
+          # Delayed event for a closed/reopened PR reads current state instead.
+          read = Mock(side_effect=[pr(7, status="UNKNOWN"), pr(7)])
+          sleep = Mock()
+          writer["run"](7, read, sleep)
+          sleep.assert_called_once_with(2)
+          assert read.call_count == 2
 
+          actual = load("WRITE")
+          actual["api"] = Mock()
+          actual["reconcile"](7, ["merge-conflict", "bug"], "merge-ready")
+          calls = actual["api"].call_args_list
+          assert len(calls) == 2 and calls[0].args[0].endswith("/labels/merge-conflict")
+          assert calls[0].args[1] == "DELETE"
+          assert calls[1].args[1:] == ("POST", {"labels": ["merge-ready"]})
+          actual["api"].reset_mock()
+          actual["reconcile"](7, ["merge-ready", "bug"], "merge-ready")
+          actual["api"].assert_not_called()
+          # Parallel writers may both create the same repository label.
+          correct = {"name": "merge-ready", "color": "0e8a16", "description": actual["managed"]["merge-ready"][1]}
+          actual["api"].side_effect = [None, None, correct]
+          actual["ensure_label"]("merge-ready")
+          assert actual["api"].call_args_list[1].kwargs == {"exists_ok": True}
           print("Merge readiness regression tests passed.")
           PY
