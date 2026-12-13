@@ -1,0 +1,78 @@
+name: Validate Merge Readiness
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/merge-readiness.yml"
+      - ".github/workflows/validate-merge-readiness.yml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/merge-readiness.yml"
+      - ".github/workflows/validate-merge-readiness.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Test reconciliation without API access
+        env:
+          GH_TOKEN: offline-test
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent
+          from unittest.mock import patch, Mock
+
+          path = Path(".github/workflows/merge-readiness.yml")
+          source = path.read_text().split("python3 - <<'PY'\n", 1)[1]
+          source = dedent(source.rsplit("\n          PY", 1)[0])
+          scope = {"__name__": "merge_readiness_test"}
+          # The production code must not make any network request at import time.
+          with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")):
+              exec(compile(source, str(path), "exec"), scope)
+              def pr(number, state="OPEN", status="CLEAN", labels=()):
+                  return dict(number=number, state=state, isDraft=False, mergeable="MERGEABLE",
+                              mergeStateStatus=status, labels={"nodes": [{"name": l} for l in labels],
+                              "pageInfo": {"hasNextPage": False}})
+
+              def configure():
+                  scope.update(ensure_labels=Mock(), closed_pr_numbers=Mock(return_value={9}),
+                               reconcile_closed=Mock(), open_prs=Mock(return_value=[pr(2), pr(3)]),
+                               one_pr=Mock(side_effect=lambda n: pr(n)), reconcile=Mock())
+              configure()
+              scope["run"]("pull_request_target", {"pull_request": {"number": 7}})
+              scope["one_pr"].assert_called_once_with(7)
+              scope["reconcile"].assert_called_once_with(7, [], "merge-ready")
+              scope["open_prs"].assert_not_called()
+              scope["closed_pr_numbers"].assert_not_called()
+
+              configure()
+              scope["one_pr"].side_effect = None
+              scope["one_pr"].return_value = pr(7, "MERGED", labels=["merge-ready", "bug"])
+              scope["run"]("pull_request_target", {"action": "closed", "pull_request": {"number": 7}})
+              scope["reconcile"].assert_called_once_with(7, ["merge-ready", "bug"], None)
+
+              configure()
+              scope["run"]("schedule", {})
+              scope["one_pr"].assert_not_called()
+              scope["closed_pr_numbers"].assert_called_once()
+              scope["reconcile_closed"].assert_called_once_with(9)
+              assert [call.args[0] for call in scope["reconcile"].call_args_list] == [2, 3]
+
+              configure()
+              scope["run"]("workflow_run", {"workflow_run": {"event": "pull_request", "pull_requests": []}})
+              scope["open_prs"].assert_called_once()
+              scope["one_pr"].assert_not_called()
+
+          print("Merge readiness regression tests passed.")
+          PY
