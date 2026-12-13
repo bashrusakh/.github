@@ -1,0 +1,185 @@
+name: PR Merge Readiness
+
+# Deterministic metadata automation; never checks out or executes PR code.
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, review_requested, review_request_removed, closed]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: ["*", "!PR Merge Readiness"]
+    types: [in_progress, completed]
+  check_suite:
+    types: [completed]
+  status:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: merge-readiness-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    # Fork and Dependabot review events can have a read-only token.
+    # Other trusted events and the periodic reconciliation cover those reviews.
+    if: >-
+      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'PR Merge Readiness') &&
+      (github.event_name != 'pull_request_review' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reconcile merge-readiness labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner, name = repo.split("/", 1)
+          root = "/repos/" + repo
+          token = os.environ["GH_TOKEN"]
+          managed = {
+              "merge-ready": ("0e8a16", "GitHub reports this PR is ready to merge."),
+              "merge-conflict": ("d73a4a", "This PR has a merge conflict with its base branch."),
+              "needs-update": ("fbca04", "GitHub requires the PR branch to be updated before merging."),
+          }
+
+          def api(path, method="GET", data=None, missing_ok=False):
+              request = urllib.request.Request(
+                  os.environ["GITHUB_API_URL"] + path,
+                  data=None if data is None else json.dumps(data).encode(),
+                  method=method,
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "merge-readiness",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read()
+                      return json.loads(body) if body else None
+              except urllib.error.HTTPError as error:
+                  if missing_ok and error.code == 404:
+                      return None
+                  raise RuntimeError(f"{method} {path}: HTTP {error.code}") from error
+
+          def paginate(path):
+              page = 1
+              while True:
+                  values = api(f"{path}?per_page=100&page={page}")
+                  yield from values
+                  if len(values) < 100:
+                      break
+                  page += 1
+
+          def desired(pr):
+              if pr["state"] != "OPEN" or pr["isDraft"]:
+                  return None
+              status, mergeable = pr["mergeStateStatus"], pr["mergeable"]
+              if mergeable == "CONFLICTING" or status == "DIRTY":
+                  return "merge-conflict"
+              if mergeable == "MERGEABLE":
+                  if status == "BEHIND":
+                      return "needs-update"
+                  if status == "CLEAN":
+                      return "merge-ready"
+              return None
+
+          # Exhaustive state mapping smoke test, including unknown and draft.
+          for state in ("CLEAN", "BEHIND", "DIRTY", "BLOCKED", "UNSTABLE", "UNKNOWN", "DRAFT", "HAS_HOOKS"):
+              expected = {"CLEAN": "merge-ready", "BEHIND": "needs-update", "DIRTY": "merge-conflict"}.get(state)
+              pr = dict(state="OPEN", isDraft=False, mergeStateStatus=state, mergeable="MERGEABLE")
+              assert desired(pr) == expected
+              assert desired(dict(pr, isDraft=True)) is None
+              assert desired(dict(pr, state="CLOSED")) is None
+          assert desired(dict(state="OPEN", isDraft=False, mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")) is None
+
+          def ensure_labels():
+              existing = {label["name"].lower(): label for label in paginate(root + "/labels")}
+              for label, (color, description) in managed.items():
+                  old = existing.get(label)
+                  if old is None:
+                      api(root + "/labels", "POST", dict(name=label, color=color, description=description))
+                  elif old["name"] != label or old["color"].lower() != color or old.get("description") != description:
+                      api(root + "/labels/" + urllib.parse.quote(old["name"], safe=""), "PATCH",
+                          dict(new_name=label, color=color, description=description))
+
+          query = """
+          query($owner: String!, $name: String!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              pullRequests(states: OPEN, first: 50, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  number state isDraft mergeable mergeStateStatus
+                  labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+                }
+              }
+            }
+          }
+          """
+
+          def open_prs():
+              cursor = None
+              while True:
+                  result = api("/graphql", "POST", dict(query=query, variables=dict(owner=owner, name=name, cursor=cursor)))
+                  if result.get("errors"):
+                      raise RuntimeError("GraphQL: " + json.dumps(result["errors"]))
+                  connection = result["data"]["repository"]["pullRequests"]
+                  yield from connection["nodes"]
+                  if not connection["pageInfo"]["hasNextPage"]:
+                      break
+                  cursor = connection["pageInfo"]["endCursor"]
+
+          def reconcile(number, current, target):
+              endpoint = f"{root}/issues/{number}/labels"
+              owned = set(current) & managed.keys()
+              # Remove obsolete states first; preserve all unrelated labels.
+              for label in sorted(owned - ({target} if target else set())):
+                  api(endpoint + "/" + urllib.parse.quote(label, safe=""), "DELETE", missing_ok=True)
+                  print(f"#{number}: removed {label}")
+              if target and target not in owned:
+                  api(endpoint, "POST", dict(labels=[target]))
+                  print(f"#{number}: added {target}")
+
+          ensure_labels()
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+              event = json.load(file)
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request_target" and event.get("action") == "closed":
+              number = event["number"]
+              current = [label["name"] for label in paginate(f"{root}/issues/{number}/labels")]
+              reconcile(number, current, None)
+
+          count = 0
+          for pr in open_prs():
+              number = pr["number"]
+              labels = pr["labels"]
+              current = [label["name"] for label in labels["nodes"]]
+              if labels["pageInfo"]["hasNextPage"]:
+                  current = [label["name"] for label in paginate(f"{root}/issues/{number}/labels")]
+              reconcile(number, current, desired(pr))
+              count += 1
+          print(f"Reconciled {count} open pull request(s).")
+          PY
