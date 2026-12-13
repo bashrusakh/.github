@@ -5,7 +5,6 @@ on:
     paths:
       - ".github/workflows/merge-readiness.yml"
       - ".github/workflows/validate-merge-readiness.yml"
-      - "README.md"
   push:
     branches: [main]
     paths:
@@ -40,7 +39,7 @@ jobs:
           assert "queue: single" in workflow
           assert "queue: max" not in workflow
           assert "cancel-in-progress: false" in workflow
-          assert "group: merge-readiness-${{ github.repository }}" in workflow
+          assert "group: merge-readiness-" + "$" + "{{ github.repository }}" in workflow
           source = workflow.split("python3 - <<'PY'\n", 1)[1]
           source = dedent(source.rsplit("\n          PY", 1)[0])
           scope = {"__name__": "merge_readiness_test"}
@@ -89,7 +88,7 @@ jobs:
 
               # Exercise the actual label writer: preserve unrelated labels,
               # remove obsolete managed labels, and make unchanged state a no-op.
-              # Restore the real function in an isolated scope.
+              # Load the real function in an isolated scope.
               actual = {"__name__": "merge_readiness_writer_test"}
               exec(compile(source, str(path), "exec"), actual)
               actual["api"] = Mock()
