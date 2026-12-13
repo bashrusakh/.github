@@ -1,9 +1,8 @@
 name: PR Merge Readiness
 
-# Deterministic metadata automation; never checks out or executes PR code.
+# Metadata only; no PR checkout, LLM, extra credentials or merge.
 on:
   workflow_call:
-  workflow_dispatch:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, review_requested, review_request_removed, closed]
   pull_request_review:
@@ -11,13 +10,11 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: ["*", "!PR Merge Readiness"]
+    workflows: ["Validate Masters", "Validate Merge Readiness"]
     types: [in_progress, completed]
   check_suite:
     types: [completed]
   status:
-  schedule:
-    - cron: "7,22,37,52 * * * *"
 
 permissions:
   contents: read
@@ -27,30 +24,27 @@ permissions:
   statuses: read
 
 jobs:
-  reconcile:
-    # Fork and Dependabot review events can have a read-only token.
-    # Other trusted events and the periodic reconciliation cover those reviews.
+  resolve:
+    # Direct PR events need no discovery runner. Ignore metadata and unrelated
+    # workflows even while legacy caller shims still subscribe to everything.
     if: >-
-      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'PR Merge Readiness') &&
-      (github.event_name != 'pull_request_review' ||
-       (github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.user.login != 'dependabot[bot]'))
-    # Events are wake-up signals, not work items: every eligible run reconciles
-    # the whole repository. Coalesce pending runs without interrupting the
-    # active writer. Keep at most one follow-up to observe changes during a run.
-    concurrency:
-      group: merge-readiness-${{ github.repository }}
-      cancel-in-progress: false
-      queue: single
+      github.event_name == 'push' ||
+      github.event_name == 'status' ||
+      (github.event_name == 'check_suite' && github.event.check_suite.app.slug != 'github-actions') ||
+      (github.event_name == 'workflow_run' &&
+       contains(fromJSON('["Build","Build dev","CI","Tests","Beta release validation","Validate Masters","Validate Merge Readiness"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      prs: ${{ steps.targets.outputs.prs }}
     steps:
-      - name: Reconcile merge-readiness labels
+      - name: Resolve affected PRs
+        id: targets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          python3 - <<'PY'
+          python3 - <<'ROUTE'
           import json
           import os
           import urllib.error
@@ -58,7 +52,6 @@ jobs:
           import urllib.request
 
           repo = os.environ["GITHUB_REPOSITORY"]
-          owner, name = repo.split("/", 1)
           root = "/repos/" + repo
           token = os.environ["GH_TOKEN"]
           managed = {
@@ -67,7 +60,7 @@ jobs:
               "needs-update": ("fbca04", "GitHub requires the PR branch to be updated before merging."),
           }
 
-          def api(path, method="GET", data=None, missing_ok=False):
+          def api(path, method="GET", data=None, missing_ok=False, exists_ok=False):
               request = urllib.request.Request(
                   os.environ["GITHUB_API_URL"] + path,
                   data=None if data is None else json.dumps(data).encode(),
@@ -86,6 +79,137 @@ jobs:
                       return json.loads(body) if body else None
               except urllib.error.HTTPError as error:
                   if missing_ok and error.code == 404:
+                      return None
+                  if exists_ok and error.code == 422:
+                      return None
+                  raise RuntimeError(f"{method} {path}: HTTP {error.code}") from error
+
+          def paginate(path, params=None, get=api):
+              page = 1
+              while True:
+                  query_params = dict(params or {}, per_page=100, page=page)
+                  values = get(path + "?" + urllib.parse.urlencode(query_params))
+                  yield from values
+                  if len(values) < 100:
+                      break
+                  page += 1
+
+          
+          def valid_number(number):
+              return type(number) is int and number > 0
+          
+          def targets(kind, event, get_pages=paginate):
+              if kind == "push":
+                  ref = event.get("ref", "")
+                  if not ref.startswith("refs/heads/"):
+                      return []
+                  numbers = {pr["number"] for pr in get_pages(root + "/pulls", {"state": "open", "base": ref.removeprefix("refs/heads/")})}
+                  # Repair old closed-PR labels on real base updates, not on every CI event.
+                  numbers.update(item["number"] for label in managed
+                                 for item in get_pages(root + "/issues", {"state": "closed", "labels": label})
+                                 if "pull_request" in item)
+                  return sorted(numbers)
+          
+              if kind == "workflow_run":
+                  source = event.get("workflow_run") or {}
+              elif kind == "check_suite":
+                  source = event.get("check_suite") or {}
+              elif kind == "status":
+                  source = {"head_sha": event.get("sha")}
+              else:
+                  raise ValueError(f"Unexpected discovery event: {kind}")
+          
+              repo_id = (event.get("repository") or {}).get("id")
+              numbers = {pr["number"] for pr in source.get("pull_requests", [])
+                         if repo_id is not None and valid_number(pr.get("number"))
+                         and ((pr.get("base") or {}).get("repo") or {}).get("id") == repo_id}
+              sha = source.get("head_sha")
+              # Forks and push-based CI may omit explicit associations. Match current
+              # head/test-merge SHA; an unrelated SHA must never cause a full fan-out.
+              if sha:
+                  for pr in get_pages(root + "/pulls", {"state": "open"}):
+                      if sha in ((pr.get("head") or {}).get("sha"), pr.get("merge_commit_sha")):
+                          numbers.add(pr["number"])
+              return sorted(numbers)
+          
+          if __name__ == "__main__":
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+                  event = json.load(file)
+              numbers = targets(os.environ["GITHUB_EVENT_NAME"], event)
+              if len(numbers) > 256:
+                  raise RuntimeError("GitHub matrix limit exceeded: more than 256 affected PRs")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+                  file.write("prs=" + json.dumps(numbers, separators=(",", ":")) + "\n")
+              print(f"Affected PRs: {numbers}")
+          ROUTE
+
+  reconcile:
+    # Direct lifecycle events use their explicit number. Review tokens from
+    # forks/Dependabot may be read-only; do not attempt unauthorized writes.
+    if: >-
+      !cancelled() &&
+      ((needs.resolve.result == 'success' && needs.resolve.outputs.prs != '[]') ||
+       (needs.resolve.result == 'skipped' &&
+        (github.event_name == 'pull_request_target' ||
+         (github.event_name == 'pull_request_review' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login != 'dependabot[bot]'))))
+    needs: resolve
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        pr: ${{ fromJSON(needs.resolve.outputs.prs || format('[{0}]', github.event.pull_request.number || 0)) }}
+    concurrency:
+      group: merge-readiness-${{ github.repository }}-pr-${{ matrix.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reconcile PR readiness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr }}
+        shell: bash
+        run: |
+          python3 - <<'WRITE'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          root = "/repos/" + repo
+          token = os.environ["GH_TOKEN"]
+          managed = {
+              "merge-ready": ("0e8a16", "GitHub reports this PR is ready to merge."),
+              "merge-conflict": ("d73a4a", "This PR has a merge conflict with its base branch."),
+              "needs-update": ("fbca04", "GitHub requires the PR branch to be updated before merging."),
+          }
+
+          def api(path, method="GET", data=None, missing_ok=False, exists_ok=False):
+              request = urllib.request.Request(
+                  os.environ["GITHUB_API_URL"] + path,
+                  data=None if data is None else json.dumps(data).encode(),
+                  method=method,
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "merge-readiness",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read()
+                      return json.loads(body) if body else None
+              except urllib.error.HTTPError as error:
+                  if missing_ok and error.code == 404:
+                      return None
+                  if exists_ok and error.code == 422:
                       return None
                   raise RuntimeError(f"{method} {path}: HTTP {error.code}") from error
 
@@ -121,45 +245,58 @@ jobs:
               assert desired(dict(pr, state="CLOSED")) is None
           assert desired(dict(state="OPEN", isDraft=False, mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")) is None
 
-          def ensure_labels():
-              existing = {label["name"].lower(): label for label in paginate(root + "/labels")}
-              for label, (color, description) in managed.items():
-                  old = existing.get(label)
-                  if old is None:
-                      api(root + "/labels", "POST", dict(name=label, color=color, description=description))
-                  elif old["name"] != label or old["color"].lower() != color or old.get("description") != description:
-                      api(root + "/labels/" + urllib.parse.quote(old["name"], safe=""), "PATCH",
-                          dict(new_name=label, color=color, description=description))
-
+          
+          def ensure_label(label):
+              color, description = managed[label]
+              endpoint = root + "/labels/" + urllib.parse.quote(label, safe="")
+              old = api(endpoint, missing_ok=True)
+              if old is None:
+                  # Distinct PR writers may bootstrap the same repository label.
+                  api(root + "/labels", "POST", dict(name=label, color=color, description=description), exists_ok=True)
+                  old = api(endpoint)
+              if old["name"] != label or old["color"].lower() != color or old.get("description") != description:
+                  api(endpoint, "PATCH", dict(new_name=label, color=color, description=description))
+          
+          owner, name = repo.split("/", 1)
           query = """
-          query($owner: String!, $name: String!, $cursor: String) {
+          query($owner: String!, $name: String!, $number: Int!) {
             repository(owner: $owner, name: $name) {
-              pullRequests(states: OPEN, first: 50, after: $cursor) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  number state isDraft mergeable mergeStateStatus
-                  labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
-                }
+              pullRequest(number: $number) {
+                number state isDraft mergeable mergeStateStatus
+                labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
               }
             }
           }
           """
-
-          def graphql(document, **variables):
-              result = api("/graphql", "POST", dict(query=document, variables=dict(owner=owner, name=name, **variables)))
+          
+          def one_pr(number):
+              result = api("/graphql", "POST", dict(query=query, variables=dict(owner=owner, name=name, number=number)))
               if result.get("errors"):
                   raise RuntimeError("GraphQL: " + json.dumps(result["errors"]))
-              return result["data"]["repository"]
-
-          def open_prs():
-              cursor = None
-              while True:
-                  connection = graphql(query, cursor=cursor)["pullRequests"]
-                  yield from connection["nodes"]
-                  if not connection["pageInfo"]["hasNextPage"]:
+              pr = result["data"]["repository"]["pullRequest"]
+              if pr is None:
+                  raise RuntimeError(f"PR #{number} not found")
+              return pr
+          
+          def run(number, get=None, pause=None):
+              import time
+              get = get or one_pr
+              pause = pause or time.sleep
+              pr = get(number)
+              # GitHub calculates mergeability asynchronously, especially after pushes.
+              for delay in (2, 4, 8):
+                  if pr["state"] != "OPEN" or pr["isDraft"] or (
+                      pr["mergeable"] != "UNKNOWN" and pr["mergeStateStatus"] != "UNKNOWN"
+                  ):
                       break
-                  cursor = connection["pageInfo"]["endCursor"]
-
+                  pause(delay)
+                  pr = get(number)
+              target = desired(pr)
+              if target:
+                  ensure_label(target)
+              reconcile_pr(pr)
+              print(f"Reconciled PR #{number}: {target or 'no readiness label'}")
+          
           def reconcile(number, current, target):
               endpoint = f"{root}/issues/{number}/labels"
               owned = set(current) & managed.keys()
@@ -171,47 +308,6 @@ jobs:
                   api(endpoint, "POST", dict(labels=[target]))
                   print(f"#{number}: added {target}")
 
-          def closed_pr_numbers(list_pages=paginate):
-              # The issues endpoint includes PRs and ordinary issues. Query each
-              # managed label independently (label filters are AND, not OR).
-              # Collect every page before removing labels to avoid shifting pages.
-              return {
-                  item["number"]
-                  for label in managed
-                  for item in list_pages(root + "/issues", {"state": "closed", "labels": label})
-                  if "pull_request" in item
-              }
-
-          def reconcile_closed(number, get=api, apply=reconcile):
-              # Re-read current state: a PR may have reopened after discovery or
-              # since a delayed closed event. Never clear an open PR on that basis.
-              item = get(f"{root}/issues/{number}")
-              if "pull_request" in item and item["state"] == "closed":
-                  apply(number, [label["name"] for label in item["labels"]], None)
-
-          # Deterministic regression checks (no network calls).
-          pages = []
-          def fake_get(path):
-              params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
-              pages.append(params)
-              return list(range(100)) if params["page"] == ["1"] else [100]
-          assert list(paginate("/test", {"state": "closed", "labels": "merge-ready"}, fake_get)) == list(range(101))
-          assert len(pages) == 2 and all(p["state"] == ["closed"] and p["labels"] == ["merge-ready"] for p in pages)
-
-          def fake_pages(path, params):
-              assert path == root + "/issues" and params["state"] == "closed"
-              return [{"number": 1, "pull_request": {}}, {"number": 2},
-                      {"number": 3, "pull_request": {}}] if params["labels"] == "merge-ready" else [{"number": 1, "pull_request": {}}]
-          assert closed_pr_numbers(fake_pages) == {1, 3}
-          changes = []
-          def record(*args):
-              changes.append(args)
-          for state in ("closed", "open"):
-              reconcile_closed(1, lambda path: {"state": state, "pull_request": {},
-                               "labels": [{"name": "merge-ready"}, {"name": "bug"}]}, record)
-          reconcile_closed(2, lambda path: {"state": "closed", "labels": []}, record)
-          assert changes == [(1, ["merge-ready", "bug"], None)]
-
           def reconcile_pr(pr):
               number = pr["number"]
               labels = pr["labels"]
@@ -220,20 +316,6 @@ jobs:
                   current = [label["name"] for label in paginate(f"{root}/issues/{number}/labels")]
               reconcile(number, current, desired(pr))
 
-          def run():
-              # A pending event may have replaced events for other PRs. Always
-              # reconcile closed and open PRs from current repository state.
-              ensure_labels()
-              closed = closed_pr_numbers()
-              for number in sorted(closed):
-                  reconcile_closed(number)
-              print(f"Checked {len(closed)} closed pull request(s) for stale managed labels.")
-              count = 0
-              for pr in open_prs():
-                  reconcile_pr(pr)
-                  count += 1
-              print(f"Reconciled {count} open pull request(s).")
-
           if __name__ == "__main__":
-              run()
-          PY
+              run(int(os.environ["PR_NUMBER"]))
+          WRITE

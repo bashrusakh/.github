@@ -55,25 +55,31 @@ The workflow owns only `merge-ready`, `merge-conflict`, and `needs-update`.
 It reads GitHub's current merge state, never merges or updates a branch,
 and does not execute PR code or use an LLM.
 
-Every eligible event requests a repository-wide reconciliation: discover and
-clean stale managed labels on closed PRs (rechecking their current state),
-then reconcile all open PRs, including drafts. Pending events are interchangeable
-because no event-specific PR list is used.
+PR lifecycle and trusted review events go directly to the individual PR
+writer. Explicit caller CI workflow start/completion events, external check
+suite completion and commit status events resolve affected PRs by verified
+association or current head/test-merge SHA. Unrelated commits do not fan out.
+A base-branch push discovers all open PRs targeting that branch and any
+closed PRs with stale managed labels. All routes use the same per-PR
+concurrency group; the writer reads current state only after obtaining it.
+There are no manual or scheduled readiness sweeps.
 
-The native repository-scoped concurrency group uses `queue: single` and
-`cancel-in-progress: false`: one active writer, at most one pending sweep.
-A new event replaces the pending sweep, not the active writer. Superseded
-pending runs can appear as cancelled in Actions; this is intentional.
-The next sweep reads current state and covers events for different PRs.
-No per-PR runners, external queue, lock or credentials are required.
+Each PR has its own `queue: max` with `cancel-in-progress: false`, allowing
+independent PRs to progress without superseding waiting jobs. Matrix
+fail-fast is disabled and at most eight jobs per matrix run concurrently.
+The per-group pending limit remains 100; the matrix limit is 256 affected
+PRs per event. Runner shortages and failures can delay updates; no finite
+GitHub queue can guarantee arbitrary event volume. A temporary UNKNOWN
+mergeability is re-read with bounded backoff.
 
-Keep caller lifecycle, review, CI start/completion, external check/status,
-base-push, manual and 15-minute scheduled triggers. CI start can invalidate a
-previous ready state; completion can restore it. The scheduled full sweep also
-repairs missed events or failed runs. Fork/Dependabot review events with
-potentially read-only tokens and self-originating workflow runs remain
-excluded by the central job guard.
+Caller workflow_run subscriptions must name actual CI workflows, never
+wildcards or PR Merge Readiness itself. The central guard also rejects
+unrecognized workflow names, self-originating GitHub Actions check suites,
+and obsolete scheduled/manual callers. Update both the central allowlist
+and caller list when adding a relevant CI workflow.
 
-This is eventual reconciliation, not a merge gate. Runner availability,
-GitHub merge-state calculation and API failures can delay label updates.
-Do not configure the metadata workflow as a required status check.
+Direct fork/Dependabot review events are skipped when the token may be
+read-only; a later trusted CI or lifecycle event reconciles those PRs.
+Direct PR events may still create a non-required branch check. Do not
+configure readiness as a required check; dependency-bot settings are
+unchanged. This is eventual metadata, not a merge gate.
