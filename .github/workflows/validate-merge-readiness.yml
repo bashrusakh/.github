@@ -72,6 +72,17 @@ jobs:
           assert targets("status", dict(event, sha="head9"), pages) == [9]
           assert targets("check_suite", dict(event, check_suite={"pull_requests": [foreign]}), pages) == []
           assert targets("push", dict(event, ref="refs/tags/v1"), pages) == []
+          assert targets("workflow_run", dict(event, workflow_run={"head_sha": "head7", "pull_requests": None}), pages) == [7]
+          # Both API paths must continue past the first page.
+          requested = []
+          def page_get(path):
+              import urllib.parse
+              page = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["page"]
+              requested.append(page)
+              return list(range(100)) if page == ["1"] else [100]
+          for scope in (route, writer):
+              assert list(scope["paginate"]("/test", {"state": "open"}, page_get)) == list(range(101))
+          assert requested == [["1"], ["2"], ["1"], ["2"]]
 
           def pr(n, state="OPEN", status="CLEAN", labels=(), draft=False):
               return dict(number=n, state=state, isDraft=draft, mergeable="MERGEABLE",
