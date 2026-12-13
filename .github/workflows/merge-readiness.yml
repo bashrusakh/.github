@@ -5,14 +5,6 @@ name: PR Merge Readiness
 on:
   workflow_call:
   workflow_dispatch:
-  push:
-    branches: [main]
-  workflow_run:
-    workflows: ["*", "!PR Merge Readiness"]
-    types: [in_progress, completed]
-  check_suite:
-    types: [completed]
-  status:
   schedule:
     - cron: "7,22,37,52 * * * *"
 
@@ -25,20 +17,17 @@ permissions:
 
 jobs:
   reconcile:
-    # Reusable workflows inherit the caller event and ref. Reject old PR-event
-    # callers and non-default-branch dispatches before entering concurrency.
-    # A skipped legacy job is not a failed PR check.
+    # Only periodic/manual reconciliation may enter the shared writer queue.
+    # Old caller events are skipped before concurrency during migration.
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      contains(fromJSON('["workflow_dispatch","push","workflow_run","check_suite","status","schedule"]'), github.event_name) &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'PR Merge Readiness')
-    # Events are wake-up signals, not work items: every eligible run reconciles
-    # the whole repository. Coalesce pending runs without interrupting the
-    # active writer. Keep at most one follow-up to observe changes during a run.
+      contains(fromJSON('["workflow_dispatch","schedule"]'), github.event_name)
+    # A bounded-rate periodic producer, not a webhook event queue.
+    # FIFO preserves waiting sweeps during runner shortages; serialize writers.
     concurrency:
       group: merge-readiness-${{ github.repository }}
       cancel-in-progress: false
-      queue: single
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

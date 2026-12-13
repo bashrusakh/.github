@@ -55,38 +55,31 @@ The workflow owns only `merge-ready`, `merge-conflict`, and `needs-update`.
 It reads GitHub's current merge state, never merges or updates a branch,
 and does not execute PR code or use an LLM.
 
-Every eligible event requests a repository-wide reconciliation: discover and
-clean stale managed labels on closed PRs (rechecking their current state),
-then reconcile all open PRs, including drafts. Pending events are interchangeable
-because no event-specific PR list is used.
+Reconcile all open PRs, including drafts, and discover and clean stale managed
+labels on closed PRs (rechecking their current state). Every run reads current
+state and does not depend on historical webhook payloads.
 
-The native repository-scoped concurrency group uses `queue: single` and
-`cancel-in-progress: false`: one active writer, at most one pending sweep.
-A new event replaces the pending sweep, not the active writer. Superseded
-pending runs can appear as cancelled in Actions; this is intentional.
-The next sweep reads current state and covers events for different PRs.
-No per-PR runners, external queue, lock or credentials are required.
+Run on a 15-minute schedule (or an intentionally longer repository-specific
+interval) and allow manual dispatch on the default branch. Do not trigger on
+PR, review, push, status, check-suite or workflow-run events. These can generate
+a burst of redundant jobs, attach canceled jobs to PR heads, or feed back into
+workflow events. The central job rejects legacy callers with these events
+before entering concurrency.
 
-Keep readiness automation off PR heads: callers must not use
-`pull_request`, `pull_request_target` or `pull_request_review`.
-Use default-branch CI start/completion, external check-suite/status,
-default-branch push, manual dispatch on the default branch and a scheduled
-full sweep. CI start can invalidate a previous ready state; completion can
-restore it. The scheduled sweep covers lifecycle/review changes without CI,
-such as draft conversion, review dismissal or closing without merge, and
-repairs missed events or failed runs. Use a 15-minute schedule unless a
-repository intentionally accepts a longer delay. GitHub may delay schedules.
+The repository-scoped concurrency group uses `queue: max` and
+`cancel-in-progress: false`. There is one writer at a time; waiting jobs are
+not superseded by newer jobs. GitHub allows up to 100 pending jobs, but a
+15-minute schedule produces only four per hour rather than one per webhook.
+If runners are unavailable for a prolonged period or users manually flood
+dispatches, the queue can still fill; GitHub also may delay/drop schedules.
+No external queue, lock or credentials are required.
 
-The central job rejects PR-event callers and non-default-branch refs before
-the concurrency group, and ignores its own workflow_run events. During
-migration an old caller may still create a skipped PR job. Already recorded
-failed/cancelled PR checks are historical and are not rewritten; a new PR head
-can avoid those old checks after the caller is migrated.
+This is periodic, eventually consistent metadata, not a merge gate. Changes
+to CI, reviews, drafts and PR lifecycle are reflected on the next successful
+sweep. A manual default-branch dispatch is available when an earlier refresh
+is needed. No immediate freshness or runner availability is guaranteed.
 
-This separation matters for dependency bots that evaluate all branch checks,
-not just mandatory ruleset checks. Do not change their test or merge policy
-to accommodate cancellations of repository metadata automation.
-
-This is eventual reconciliation, not a merge gate. Runner availability,
-GitHub merge-state calculation and API failures can delay label updates.
+Dependency bots may evaluate all branch checks, not just required checks.
+Keeping readiness off PR heads avoids interference without changing their test
+or automerge policy. Historical failed/cancelled PR checks are not rewritten.
 Do not configure the metadata workflow as a required status check.

@@ -40,15 +40,13 @@ jobs:
           triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
           assert {line.strip().rstrip(":") for line in triggers.splitlines()
                   if line.startswith("  ") and not line.startswith("    ")} == {
-              "workflow_call", "workflow_dispatch", "push", "workflow_run",
-              "check_suite", "status", "schedule",
+              "workflow_call", "workflow_dispatch", "schedule",
           }
           assert "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)" in workflow
-          assert """contains(fromJSON('["workflow_dispatch","push","workflow_run","check_suite","status","schedule"]'), github.event_name)""" in workflow
-          assert "github.event.workflow_run.name != 'PR Merge Readiness'" in workflow
-          # The full sweep and single-slot queue are a joint invariant.
-          assert "queue: single" in workflow
-          assert "queue: max" not in workflow
+          assert """contains(fromJSON('["workflow_dispatch","schedule"]'), github.event_name)""" in workflow
+          # The bounded-rate producer and non-preemptive FIFO are a joint invariant.
+          assert "queue: max" in workflow
+          assert "queue: single" not in workflow
           assert "cancel-in-progress: false" in workflow
           assert "group: merge-readiness-" + "$" + "{{ github.repository }}" in workflow
           source = workflow.split("python3 - <<'PY'\n", 1)[1]
