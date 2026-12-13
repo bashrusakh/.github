@@ -34,7 +34,13 @@ jobs:
           from unittest.mock import patch, Mock
 
           path = Path(".github/workflows/merge-readiness.yml")
-          source = path.read_text().split("python3 - <<'PY'\n", 1)[1]
+          workflow = path.read_text()
+          # The full sweep and single-slot queue are a joint invariant.
+          assert "queue: single" in workflow
+          assert "queue: max" not in workflow
+          assert "cancel-in-progress: false" in workflow
+          assert "group: merge-readiness-" + "$" + "{{ github.repository }}" in workflow
+          source = workflow.split("python3 - <<'PY'\n", 1)[1]
           source = dedent(source.rsplit("\n          PY", 1)[0])
           scope = {"__name__": "merge_readiness_test"}
           # The production code must not make any network request at import time.
@@ -45,34 +51,57 @@ jobs:
                               mergeStateStatus=status, labels={"nodes": [{"name": l} for l in labels],
                               "pageInfo": {"hasNextPage": False}})
 
-              def configure():
-                  scope.update(ensure_labels=Mock(), closed_pr_numbers=Mock(return_value={9}),
-                               reconcile_closed=Mock(), open_prs=Mock(return_value=[pr(2), pr(3)]),
-                               one_pr=Mock(side_effect=lambda n: pr(n)), reconcile=Mock())
-              configure()
-              scope["run"]("pull_request_target", {"pull_request": {"number": 7}})
-              scope["one_pr"].assert_called_once_with(7)
-              scope["reconcile"].assert_called_once_with(7, [], "merge-ready")
-              scope["open_prs"].assert_not_called()
-              scope["closed_pr_numbers"].assert_not_called()
-
-              configure()
-              scope["one_pr"].side_effect = None
-              scope["one_pr"].return_value = pr(7, "MERGED", labels=["merge-ready", "bug"])
-              scope["run"]("pull_request_target", {"action": "closed", "pull_request": {"number": 7}})
-              scope["reconcile"].assert_called_once_with(7, ["merge-ready", "bug"], None)
-
-              configure()
-              scope["run"]("schedule", {})
-              scope["one_pr"].assert_not_called()
+              # Model a burst: close, draft, conflict and review events for
+              # different PRs are replaced by one pending wake-up. Its sweep
+              # must repair every PR, regardless of which event survived.
+              scope.update(ensure_labels=Mock(),
+                           closed_pr_numbers=Mock(return_value={9, 10}),
+                           reconcile_closed=Mock(),
+                           open_prs=Mock(return_value=[
+                               pr(2, labels=["merge-conflict", "bug"]),
+                               pr(3, status="BEHIND"),
+                               pr(4, status="DIRTY", labels=["merge-ready"]),
+                               dict(pr(5, labels=["merge-ready"]), isDraft=True),
+                           ]),
+                           reconcile=Mock())
+              scope["run"]()
+              scope["ensure_labels"].assert_called_once()
               scope["closed_pr_numbers"].assert_called_once()
-              scope["reconcile_closed"].assert_called_once_with(9)
-              assert [call.args[0] for call in scope["reconcile"].call_args_list] == [2, 3]
+              assert [call.args for call in scope["reconcile_closed"].call_args_list] == [(9,), (10,)]
+              assert [call.args for call in scope["reconcile"].call_args_list] == [
+                  (2, ["merge-conflict", "bug"], "merge-ready"),
+                  (3, [], "needs-update"),
+                  (4, ["merge-ready"], "merge-conflict"),
+                  (5, ["merge-ready"], None),
+              ]
 
-              configure()
-              scope["run"]("workflow_run", {"workflow_run": {"event": "pull_request", "pull_requests": []}})
-              scope["open_prs"].assert_called_once()
-              scope["one_pr"].assert_not_called()
+              # The next sweep observes new state, not an earlier event payload.
+              scope["reconcile"].reset_mock()
+              scope["reconcile_closed"].reset_mock()
+              scope["closed_pr_numbers"].return_value = {2}
+              scope["open_prs"].return_value = [pr(3), pr(9, labels=["needs-update"])]
+              scope["run"]()
+              scope["reconcile_closed"].assert_called_once_with(2)
+              assert [call.args for call in scope["reconcile"].call_args_list] == [
+                  (3, [], "merge-ready"), (9, ["needs-update"], "merge-ready"),
+              ]
+
+              # Exercise the actual label writer: preserve unrelated labels,
+              # remove obsolete managed labels, and make unchanged state a no-op.
+              # Load the real function in an isolated scope.
+              actual = {"__name__": "merge_readiness_writer_test"}
+              exec(compile(source, str(path), "exec"), actual)
+              actual["api"] = Mock()
+              actual["reconcile"](7, ["merge-conflict", "bug"], "merge-ready")
+              calls = actual["api"].call_args_list
+              assert len(calls) == 2
+              assert calls[0].args[0].endswith("/issues/7/labels/merge-conflict")
+              assert calls[0].args[1] == "DELETE"
+              assert calls[1].args[0].endswith("/issues/7/labels")
+              assert calls[1].args[1:] == ("POST", {"labels": ["merge-ready"]})
+              actual["api"].reset_mock()
+              actual["reconcile"](7, ["merge-ready", "bug"], "merge-ready")
+              actual["api"].assert_not_called()
 
           print("Merge readiness regression tests passed.")
           PY
