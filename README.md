@@ -67,12 +67,25 @@ pending runs can appear as cancelled in Actions; this is intentional.
 The next sweep reads current state and covers events for different PRs.
 No per-PR runners, external queue, lock or credentials are required.
 
-Keep caller lifecycle, review, CI start/completion, external check/status,
-base-push, manual and 15-minute scheduled triggers. CI start can invalidate a
-previous ready state; completion can restore it. The scheduled full sweep also
-repairs missed events or failed runs. Fork/Dependabot review events with
-potentially read-only tokens and self-originating workflow runs remain
-excluded by the central job guard.
+Keep readiness automation off PR heads: callers must not use
+`pull_request`, `pull_request_target` or `pull_request_review`.
+Use default-branch CI start/completion, external check-suite/status,
+default-branch push, manual dispatch on the default branch and a scheduled
+full sweep. CI start can invalidate a previous ready state; completion can
+restore it. The scheduled sweep covers lifecycle/review changes without CI,
+such as draft conversion, review dismissal or closing without merge, and
+repairs missed events or failed runs. Use a 15-minute schedule unless a
+repository intentionally accepts a longer delay. GitHub may delay schedules.
+
+The central job rejects PR-event callers and non-default-branch refs before
+the concurrency group, and ignores its own workflow_run events. During
+migration an old caller may still create a skipped PR job. Already recorded
+failed/cancelled PR checks are historical and are not rewritten; a new PR head
+can avoid those old checks after the caller is migrated.
+
+This separation matters for dependency bots that evaluate all branch checks,
+not just mandatory ruleset checks. Do not change their test or merge policy
+to accommodate cancellations of repository metadata automation.
 
 This is eventual reconciliation, not a merge gate. Runner availability,
 GitHub merge-state calculation and API failures can delay label updates.

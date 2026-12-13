@@ -1,13 +1,10 @@
 name: PR Merge Readiness
 
-# Deterministic metadata automation; never checks out or executes PR code.
+# Repository metadata automation, not a PR check; never executes PR code.
+# Only default-branch events may enter the reconciliation queue.
 on:
   workflow_call:
   workflow_dispatch:
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, review_requested, review_request_removed, closed]
-  pull_request_review:
-    types: [submitted, dismissed, edited]
   push:
     branches: [main]
   workflow_run:
@@ -28,13 +25,13 @@ permissions:
 
 jobs:
   reconcile:
-    # Fork and Dependabot review events can have a read-only token.
-    # Other trusted events and the periodic reconciliation cover those reviews.
+    # Reusable workflows inherit the caller event and ref. Reject old PR-event
+    # callers and non-default-branch dispatches before entering concurrency.
+    # A skipped legacy job is not a failed PR check.
     if: >-
-      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'PR Merge Readiness') &&
-      (github.event_name != 'pull_request_review' ||
-       (github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.user.login != 'dependabot[bot]'))
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      contains(fromJSON('["workflow_dispatch","push","workflow_run","check_suite","status","schedule"]'), github.event_name) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'PR Merge Readiness')
     # Events are wake-up signals, not work items: every eligible run reconciles
     # the whole repository. Coalesce pending runs without interrupting the
     # active writer. Keep at most one follow-up to observe changes during a run.
