@@ -162,8 +162,11 @@ jobs:
         pr: ${{ fromJSON(needs.resolve.outputs.prs || format('[{0}]', github.event.pull_request.number || 0)) }}
     concurrency:
       group: merge-readiness-${{ github.repository }}-pr-${{ matrix.pr }}
+      # Reconcile reads live state after obtaining the lock; intermediate
+      # events carry no work that must be replayed. Keep only the newest waiter.
+      # Let an active writer finish its remove/add label operations.
       cancel-in-progress: false
-      queue: max
+      queue: single
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
