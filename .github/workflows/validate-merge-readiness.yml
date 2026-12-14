@@ -35,7 +35,7 @@ jobs:
 
           path = Path(".github/workflows/merge-readiness.yml")
           workflow = path.read_text()
-          assert "queue: max" in workflow and "queue: single" not in workflow
+          assert "queue: single" in workflow and "queue: max" not in workflow
           assert "cancel-in-progress: false" in workflow
           assert "group: merge-readiness-" + "$" + "{{ github.repository }}-pr-" + "$" + "{{ matrix.pr }}" in workflow
           assert "fail-fast: false" in workflow

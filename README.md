@@ -64,12 +64,14 @@ closed PRs with stale managed labels. All routes use the same per-PR
 concurrency group; the writer reads current state only after obtaining it.
 There are no manual or scheduled readiness sweeps.
 
-Each PR has its own `queue: max` with `cancel-in-progress: false`, allowing
-independent PRs to progress without superseding waiting jobs. Matrix
-fail-fast is disabled and at most eight jobs per matrix run concurrently.
-The per-group pending limit remains 100; the matrix limit is 256 affected
-PRs per event. Runner shortages and failures can delay updates; no finite
-GitHub queue can guarantee arbitrary event volume. A temporary UNKNOWN
+Each PR has its own `queue: single` with `cancel-in-progress: false`:
+one active writer and at most one waiting writer; a newer request replaces
+an older waiter for that PR. No intermediate event needs replay because each
+writer reads current GitHub state after acquiring the group. Active writers
+are not interrupted between removing and adding labels. Distinct PRs keep
+independent groups. Matrix fail-fast is disabled and at most eight jobs per
+matrix run concurrently; the matrix limit is 256 affected PRs per event.
+Runner shortages and failures can delay updates. A temporary UNKNOWN
 mergeability is re-read with bounded backoff.
 
 Caller workflow_run subscriptions must name actual CI workflows, never
